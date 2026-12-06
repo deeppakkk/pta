@@ -6,223 +6,232 @@ from io import BytesIO
 
 st.set_page_config(page_title="Pressure Transient Analysis", page_icon="🛢️", layout="wide")
 
-st.title("Pressure Transient Analysis Workbench")
-st.caption("Pressure-buildup interpretation • Horner analysis • Log-log pressure derivative")
-
-st.warning(
-    "Engineering-use note: This is an educational screening tool. Results depend on the validity of "
-    "the input data, unit consistency, test assumptions and selection of the radial-flow interval. "
-    "Verify interpretations independently before using them for field decisions."
-)
-
 @st.cache_data
 def make_sample():
-    # Synthetic buildup dataset with a broadly linear Horner response plus small deterministic noise.
     rng = np.random.default_rng(7)
-    tp = 120.0  # hours
-    dt = np.geomspace(0.03, 30.0, 65)
-    H = (tp + dt) / dt
-    p0 = 6100.0
-    m = 85.0
-    # Pressure buildup trend: pws = intercept - m*log10(H); values rise as H falls.
-    pws = p0 - m * np.log10(H) + rng.normal(0, 1.2, len(dt))
-    return pd.DataFrame({"shut_in_time_hr": dt, "pressure_psi": pws})
+    tp = 120.0
+    dt = np.geomspace(0.03, 30.0, 79)
+    horner = (tp + dt) / dt
+    pws = 6102.0 - 85.0 * np.log10(horner) + rng.normal(0, 0.45, len(dt))
+    return pd.DataFrame({"t (hrs)": dt, "Pwf (psia)": pws})
 
-def to_excel_bytes(df):
+def excel_bytes(df):
     bio = BytesIO()
     with pd.ExcelWriter(bio, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="BuildupData")
-    bio.seek(0)
+        df.to_excel(writer, index=False, sheet_name="PTA_Data")
     return bio.getvalue()
 
-def bourdet_derivative(t, y):
-    """Simple centered derivative dy/dln(t), using adjacent points in log-time."""
+def read_upload(file):
+    return pd.read_csv(file) if file.name.lower().endswith(".csv") else pd.read_excel(file)
+
+def bourdet_derivative(t, p, window=1.0):
+    """Three-point logarithmic derivative for irregularly spaced time data."""
+    t = np.asarray(t, dtype=float)
+    p = np.asarray(p, dtype=float)
     x = np.log(t)
-    d = np.full_like(y, np.nan, dtype=float)
-    for i in range(1, len(y)-1):
-        if x[i+1] > x[i-1]:
-            d[i] = (y[i+1] - y[i-1]) / (x[i+1] - x[i-1])
-    return d
+    result = np.full(len(p), np.nan)
+    for i in range(1, len(p)-1):
+        left, right = x[i]-x[i-1], x[i+1]-x[i]
+        if left <= 0 or right <= 0 or min(left, right) < max(window, 1e-8)*0.15:
+            continue
+        m1 = (p[i]-p[i-1])/left
+        m2 = (p[i+1]-p[i])/right
+        result[i] = (m1*right + m2*left)/(left+right)
+    return result
 
+def safe_fit(x, y):
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    good = np.isfinite(x) & np.isfinite(y)
+    x, y = x[good], y[good]
+    if len(x) < 3 or np.ptp(x) == 0:
+        return None
+    slope, intercept = np.polyfit(x, y, 1)
+    pred = slope*x + intercept
+    ss_res, ss_tot = np.sum((y-pred)**2), np.sum((y-y.mean())**2)
+    return slope, intercept, 1-ss_res/ss_tot if ss_tot > 0 else np.nan
+
+st.title("Pressure transient Analysis")
 with st.sidebar:
-    st.header("Reservoir & fluid inputs")
-    q = st.number_input("Oil rate before shut-in, q (STB/day)", min_value=0.01, value=500.0, step=10.0)
-    mu = st.number_input("Oil viscosity, μ (cP)", min_value=0.001, value=0.80, step=0.05, format="%.3f")
-    Bo = st.number_input("Formation volume factor, Bo (rb/STB)", min_value=0.01, value=1.13, step=0.01)
-    h = st.number_input("Net pay thickness, h (ft)", min_value=0.1, value=70.0, step=1.0)
-    phi = st.number_input("Porosity, φ (fraction)", min_value=0.001, max_value=0.6, value=0.10, step=0.01)
-    ct = st.number_input("Total compressibility, ct (1/psi)", min_value=1e-8, value=1.70e-5, step=1e-6, format="%.2e")
-    rw = st.number_input("Wellbore radius, rw (ft)", min_value=0.01, value=0.20, step=0.01)
-    tp = st.number_input("Production time before shut-in, tp (hr)", min_value=0.01, value=120.0, step=1.0)
-    p_wf = st.number_input("Flowing pressure immediately before shut-in (psi)", min_value=0.0, value=5800.0, step=10.0)
+    st.number_input("Viscosity(cp)", min_value=0.001, value=0.80, step=0.05, format="%.2f", key="mu")
+    st.number_input("Flow rate(stb/day)", min_value=0.01, value=500.0, step=10.0, key="q")
+    st.number_input("Wellbore Radius (ft)", min_value=0.001, value=0.20, step=0.01, format="%.2f", key="rw")
+    st.number_input("Initial Reservoir Pressure(psi)", min_value=0.0, value=6102.0, step=10.0, key="pi")
+    st.number_input("Formation Volume Factor(bbl/stb)", min_value=0.01, value=1.13, step=0.01, key="bo")
+    st.number_input("formation thickness(feet)", min_value=0.1, value=70.0, step=1.0, key="h")
+    st.number_input("Porosity", min_value=0.001, max_value=0.6, value=0.10, step=0.01, key="phi")
+    st.number_input("Compressibility(psi)", min_value=1e-8, value=0.0000170, step=0.000001, format="%.7f", key="ct")
+    st.number_input("Production time before shut-in (hrs)", min_value=0.01, value=120.0, step=1.0, key="tp")
+    st.number_input("Flowing pressure before shut-in (psia)", min_value=0.0, value=5800.0, step=10.0, key="pwf")
 
-st.subheader("1. Load pressure-buildup data")
-st.write("Upload an Excel or CSV file containing shut-in time and pressure. Required fields: time after shut-in (hours) and shut-in pressure (psi).")
-
+st.write("Choose an Excel file")
+uploaded = st.file_uploader("Upload", type=["xlsx", "xls", "csv"], label_visibility="collapsed")
 sample = make_sample()
-c1, c2 = st.columns([2, 1])
-with c1:
-    uploaded = st.file_uploader("Upload test data", type=["xlsx", "xls", "csv"])
-with c2:
-    st.download_button("Download sample CSV", sample.to_csv(index=False).encode("utf-8"), "sample_pta_buildup.csv", "text/csv")
-    st.download_button("Download sample Excel", to_excel_bytes(sample), "sample_pta_buildup.xlsx",
-                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
+use_sample = st.checkbox("Give result on sample data", value=uploaded is None)
 if uploaded is not None:
     try:
-        if uploaded.name.lower().endswith(".csv"):
-            raw = pd.read_csv(uploaded)
-        else:
-            raw = pd.read_excel(uploaded)
-    except Exception as e:
-        st.error(f"Could not read the uploaded file: {e}")
+        raw = read_upload(uploaded)
+    except Exception as exc:
+        st.error(f"Unable to read the uploaded file: {exc}")
         st.stop()
+elif use_sample:
+    raw = sample.copy()
 else:
-    use_sample = st.checkbox("Use synthetic sample data", value=True)
-    raw = sample.copy() if use_sample else pd.DataFrame()
-
-if raw.empty:
-    st.info("Upload a dataset or select the synthetic sample data to continue.")
+    st.info("Upload an Excel/CSV file or select 'Give result on sample data'.")
     st.stop()
 
-st.write("Preview")
-st.dataframe(raw.head(10), use_container_width=True)
+if raw.empty or len(raw.columns) < 2:
+    st.error("The selected file must contain at least two columns and one data row.")
+    st.stop()
 
+st.write("Data from the uploaded file:")
+st.dataframe(raw, use_container_width=True, height=430)
 cols = list(raw.columns)
-default_t = next((i for i, c in enumerate(cols) if str(c).lower() in ["shut_in_time_hr", "time_hr", "time", "delta_t_hr", "dt_hr"]), 0)
-default_p = next((i for i, c in enumerate(cols) if "pressure" in str(c).lower() or str(c).lower() in ["pws", "pressure_psi"]), min(1, len(cols)-1))
-m1, m2 = st.columns(2)
-with m1:
-    time_col = st.selectbox("Shut-in time column (hours)", cols, index=default_t)
-with m2:
-    pressure_col = st.selectbox("Shut-in pressure column (psi)", cols, index=default_p)
 
-data = raw[[time_col, pressure_col]].copy()
-data.columns = ["dt_hr", "pws_psi"]
-data["dt_hr"] = pd.to_numeric(data["dt_hr"], errors="coerce")
-data["pws_psi"] = pd.to_numeric(data["pws_psi"], errors="coerce")
-data = data.dropna().query("dt_hr > 0").sort_values("dt_hr").drop_duplicates("dt_hr").reset_index(drop=True)
+def guess_col(words, fallback):
+    for i, col in enumerate(cols):
+        if any(w in str(col).lower() for w in words):
+            return i
+    return min(fallback, len(cols)-1)
 
+c1, c2 = st.columns(2)
+with c1:
+    xcol = st.selectbox("Select X-axis column", cols, index=guess_col(["time", "t (", "delta"], 0))
+with c2:
+    ycol = st.selectbox("Select Y-axis column", cols, index=guess_col(["pressure", "pwf", "pws"], 1))
+if xcol == ycol:
+    st.warning("Choose different columns for time and pressure.")
+    st.stop()
+
+data = raw[[xcol, ycol]].copy()
+data.columns = ["time_hr", "pressure_psi"]
+data["time_hr"] = pd.to_numeric(data["time_hr"], errors="coerce")
+data["pressure_psi"] = pd.to_numeric(data["pressure_psi"], errors="coerce")
+data = data.replace([np.inf, -np.inf], np.nan).dropna()
+data = data[data.time_hr > 0].sort_values("time_hr").drop_duplicates("time_hr").reset_index(drop=True)
 if len(data) < 6:
-    st.error("At least six valid, positive-time pressure observations are required.")
+    st.error("At least six valid observations with positive time are required.")
     st.stop()
 
-st.success(f"Loaded {len(data)} valid observations.")
+if st.button("Generate Linear Plot"):
+    fig, ax = plt.subplots(figsize=(9, 4))
+    ax.plot(data.time_hr, data.pressure_psi, "o-", ms=4)
+    ax.set(xlabel="Time (hrs)", ylabel="Pressure (psia)", title="Pressure versus time")
+    ax.grid(True, alpha=.3)
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
 
-st.subheader("2. Horner buildup analysis")
-data["horner_ratio"] = (tp + data["dt_hr"]) / data["dt_hr"]
-data["log_horner"] = np.log10(data["horner_ratio"])
+st.header("Transient Flow curve at constant flow rate")
+if st.button("Generate Semilog-Plot"):
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.semilogx(data.time_hr, data.pressure_psi, "o-", ms=4)
+    ax.set(xlabel="Time after shut-in (hrs)", ylabel="Pressure (psia)", title="Semilog pressure-buildup plot")
+    ax.grid(True, which="both", alpha=.3)
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
 
-st.markdown("Select the interval that appears linear on the Horner plot. Avoid early-time wellbore-storage data and late-time boundary effects.")
-lo, hi = st.columns(2)
-with lo:
-    fit_start = st.number_input("Fit start row (1-based)", min_value=1, max_value=len(data)-3, value=2, step=1)
-with hi:
-    fit_end = st.number_input("Fit end row (1-based)", min_value=4, max_value=len(data), value=len(data)-2, step=1)
+st.subheader("For selection the time period the slicer will be given below")
+max_row = len(data)-1
+start_row = st.slider("Select start row", 0, max_row-3, 0)
+end_row = st.slider("Select end row", start_row+3, max_row, max_row)
+selected = data.iloc[start_row:end_row+1].copy()
 
-start_idx = int(fit_start)-1
-end_idx = int(fit_end)
-if end_idx - start_idx < 3:
-    st.error("Select at least four points for the regression interval.")
-    st.stop()
+st.header("Estimation of Permeability and Skin")
+st.write("Note: For estimation permeability and skin select the proper IARF region using slicer")
+if st.button("Generate IARF region Plot"):
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.semilogx(data.time_hr, data.pressure_psi, "o-", color="0.45", label="All observations")
+    ax.semilogx(selected.time_hr, selected.pressure_psi, "o-", label="Selected IARF interval")
+    ax.set(xlabel="Time after shut-in (hrs)", ylabel="Pressure (psia)", title="Selected IARF region")
+    ax.grid(True, which="both", alpha=.3)
+    ax.legend()
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
 
-fit = data.iloc[start_idx:end_idx]
-slope, intercept = np.polyfit(fit["log_horner"], fit["pws_psi"], 1)
-pred = slope * fit["log_horner"] + intercept
-ss_res = float(np.sum((fit["pws_psi"] - pred)**2))
-ss_tot = float(np.sum((fit["pws_psi"] - fit["pws_psi"].mean())**2))
-r2 = 1 - ss_res/ss_tot if ss_tot > 0 else np.nan
-m_abs = abs(float(slope))
+iarf_fit = safe_fit(np.log10(selected.time_hr), selected.pressure_psi)
+if iarf_fit:
+    iarf_slope, iarf_intercept, iarf_r2 = iarf_fit
+    m = abs(iarf_slope)
+    k_semilog = 162.6*st.session_state.q*st.session_state.mu*st.session_state.bo/(m*st.session_state.h) if m > 0 else np.nan
+    p1hr = iarf_intercept
+    skin_semilog = 1.151*((p1hr-st.session_state.pwf)/m - np.log10(k_semilog/(st.session_state.phi*st.session_state.mu*st.session_state.ct*st.session_state.rw**2)) + 3.23) if np.isfinite(k_semilog) and k_semilog > 0 else np.nan
+    st.caption(f"Selected interval: rows {start_row}–{end_row} | slope = {iarf_slope:.3f} psi/log cycle | R² = {iarf_r2:.4f}")
+    a, b, c = st.columns(3)
+    a.metric("Permeability (semilog)", f"{k_semilog:.2f} mD" if np.isfinite(k_semilog) else "N/A")
+    b.metric("Skin (semilog)", f"{skin_semilog:.2f}" if np.isfinite(skin_semilog) else "N/A")
+    c.metric("IARF fit R²", f"{iarf_r2:.4f}" if np.isfinite(iarf_r2) else "N/A")
+else:
+    st.info("Select at least four usable points in the IARF interval.")
 
-# Field-unit oil permeability equation; slope is psi per log10 cycle.
-k_md = 162.6 * q * mu * Bo / (m_abs * h) if m_abs > 0 else np.nan
+st.header("Wellbore Storage")
+st.markdown("- Wellbore storage refers to the initial phase when production comes from fluid expansion in the wellbore, not the reservoir.")
+st.write("Note: For estimation wellbore constant select the proper wellbore region using slicer")
+w_start = st.slider("Select wellbore start row", 0, max_row-3, 0, key="w_start")
+w_end = st.slider("Select wellbore end row", w_start+3, max_row, min(max_row, max(w_start+3, min(12, max_row))), key="w_end")
+wdata = data.iloc[w_start:w_end+1]
+if st.button("Generate WellBore Storage region Plot"):
+    dp_all = np.abs(data.pressure_psi.to_numpy()-st.session_state.pwf)
+    dp_w = np.abs(wdata.pressure_psi.to_numpy()-st.session_state.pwf)
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.loglog(data.time_hr, np.maximum(dp_all, 1e-9), "o-", color="0.65", label="All data")
+    ax.loglog(wdata.time_hr, np.maximum(dp_w, 1e-9), "o-", label="Selected wellbore region")
+    ax.set(xlabel="Time after shut-in (hrs)", ylabel="|Pressure change| (psi)", title="Wellbore storage diagnostic")
+    ax.grid(True, which="both", alpha=.3)
+    ax.legend()
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
+    fit_ws = safe_fit(np.log10(wdata.time_hr), np.log10(np.maximum(dp_w, 1e-9)))
+    if fit_ws:
+        st.metric("Early-time log-log slope (diagnostic)", f"{fit_ws[0]:.3f}")
+        st.caption("A slope near +1 on a pressure-change versus time log-log plot is commonly consistent with wellbore-storage-dominated behavior; confirm using the derivative response.")
 
-# One-hour pressure from fitted Horner line; H at dt=1 hour.
-p_1hr = slope * np.log10((tp + 1.0)/1.0) + intercept
-# Standard semilog buildup skin estimate (field units), using p1hr and pre-shut-in flowing pressure.
-skin = 1.151 * (((p_1hr - p_wf)/m_abs) - np.log10(k_md/(phi*mu*ct*rw**2)) + 3.23) if m_abs > 0 and k_md > 0 else np.nan
+st.header("Pressure derivative Plot")
+a1, a2 = st.columns(2)
+with a1:
+    aval = st.number_input("Enter the value of a:", value=135.00, step=1.0, format="%.2f")
+with a2:
+    bval = st.number_input("Enter the value of b:", value=0.00, step=0.1, format="%.2f")
+if st.button("Generate Derivative Log-Plot"):
+    dp = data.pressure_psi.to_numpy()-st.session_state.pwf
+    deriv = bourdet_derivative(data.time_hr.to_numpy(), dp)
+    positive = (dp > 0) & np.isfinite(dp)
+    fig, ax = plt.subplots(figsize=(9, 4.8))
+    ax.loglog(data.time_hr[positive], dp[positive], "o-", ms=3, label="Pressure change, Δp")
+    dpos = np.isfinite(deriv) & (deriv > 0)
+    if dpos.any():
+        ax.loglog(data.time_hr[dpos], deriv[dpos], "s-", ms=3, label="Bourdet pressure derivative")
+    if np.isfinite(aval) and np.isfinite(bval) and aval > 0:
+        xx = np.geomspace(data.time_hr.min(), data.time_hr.max(), 100)
+        ax.loglog(xx, aval*xx**bval, "--", label=f"Reference: a·tᵇ (a={aval:g}, b={bval:g})")
+    ax.set(xlabel="Time after shut-in (hrs)", ylabel="Pressure / derivative (psi)", title="Log-log pressure and derivative plot")
+    ax.grid(True, which="both", alpha=.3)
+    ax.legend()
+    st.pyplot(fig, use_container_width=True)
+    plt.close(fig)
+    st.caption("The a and b inputs define an optional reference power-law curve a·tᵇ; they do not alter measured pressure or derivative data.")
 
-fig, ax = plt.subplots(figsize=(9, 5))
-ax.scatter(data["log_horner"], data["pws_psi"], label="Measured data", s=28)
-xline = np.linspace(data["log_horner"].min(), data["log_horner"].max(), 200)
-ax.plot(xline, slope*xline + intercept, label="Selected-interval regression", linewidth=2)
-ax.axvspan(fit["log_horner"].min(), fit["log_horner"].max(), alpha=0.12, label="Regression interval")
-ax.set_xlabel("log10(Horner ratio)")
-ax.set_ylabel("Shut-in pressure (psi)")
-ax.set_title("Horner plot")
-ax.grid(True, alpha=0.3)
-ax.legend()
-st.pyplot(fig, use_container_width=True)
-plt.close(fig)
+if st.button("Estimation of K and S using derivative method"):
+    dp = data.pressure_psi.to_numpy()-st.session_state.pwf
+    deriv = bourdet_derivative(data.time_hr.to_numpy(), dp)
+    mask = (data.index >= start_row) & (data.index <= end_row) & np.isfinite(deriv) & (deriv > 0)
+    plateau = float(np.nanmedian(deriv[mask])) if np.any(mask) else np.nan
+    k_deriv = 70.6*st.session_state.q*st.session_state.bo*st.session_state.mu/(plateau*st.session_state.h) if np.isfinite(plateau) and plateau > 0 else np.nan
+    skin_deriv = 1.151*((p1hr-st.session_state.pwf)/m - np.log10(k_deriv/(st.session_state.phi*st.session_state.mu*st.session_state.ct*st.session_state.rw**2)) + 3.23) if iarf_fit and np.isfinite(k_deriv) and k_deriv > 0 and m > 0 else np.nan
+    d1, d2, d3 = st.columns(3)
+    d1.metric("Derivative plateau", f"{plateau:.3f} psi" if np.isfinite(plateau) else "N/A")
+    d2.metric("Permeability (derivative)", f"{k_deriv:.2f} mD" if np.isfinite(k_deriv) else "N/A")
+    d3.metric("Skin (derivative-assisted)", f"{skin_deriv:.2f}" if np.isfinite(skin_deriv) else "N/A")
+    st.caption("K uses k = 70.6 q Bo μ /(h·derivative), for derivative d(Δp)/dln(t). Skin is approximate and uses the selected semilog interval. Verify units, pressure datum and radial-flow plateau before interpretation.")
 
-r1, r2c, r3, r4 = st.columns(4)
-r1.metric("Semilog slope |m|", f"{m_abs:,.2f} psi/cycle")
-r2c.metric("Permeability estimate", f"{k_md:,.2f} mD" if np.isfinite(k_md) else "N/A")
-r3.metric("Skin estimate", f"{skin:,.2f}" if np.isfinite(skin) else "N/A")
-r4.metric("Fit R²", f"{r2:.4f}" if np.isfinite(r2) else "N/A")
-
-st.caption(
-    "Permeability uses the conventional field-unit oil buildup relation k = 162.6 q μ Bo / (m h). "
-    "Skin uses the semilog Horner approximation and is sensitive to the selected straight-line interval, "
-    "pressure datum, flowing pressure and assumptions."
-)
-
-with st.expander("Show regression and calculated values"):
-    st.write({
-        "Regression slope (psi per log10 cycle)": float(slope),
-        "Regression intercept (psi)": float(intercept),
-        "R-squared": float(r2),
-        "Estimated p at 1 hour shut-in (psi)": float(p_1hr),
-        "Estimated permeability (mD)": float(k_md),
-        "Estimated skin": float(skin)
-    })
-
-st.subheader("3. Log-log pressure change and derivative")
-st.write(
-    "For buildup data, this screening plot uses pressure change Δp = pws − pwf and a centered "
-    "finite-difference derivative d(Δp)/dln(Δt). It is a simple derivative estimate, not a full "
-    "Bourdet derivative implementation."
-)
-dp = data["pws_psi"].to_numpy() - p_wf
-deriv = bourdet_derivative(data["dt_hr"].to_numpy(), dp)
-valid = (data["dt_hr"].to_numpy() > 0) & (dp > 0)
-fig2, ax2 = plt.subplots(figsize=(9, 5))
-ax2.loglog(data.loc[valid, "dt_hr"], dp[valid], "o-", label="Δp = pws − pwf")
-dvalid = valid & np.isfinite(deriv) & (deriv > 0)
-if np.any(dvalid):
-    ax2.loglog(data.loc[dvalid, "dt_hr"], deriv[dvalid], "s-", label="d(Δp)/dln(Δt)")
-ax2.set_xlabel("Shut-in time, Δt (hr)")
-ax2.set_ylabel("Pressure change / derivative (psi)")
-ax2.set_title("Log-log pressure-change and derivative diagnostic")
-ax2.grid(True, which="both", alpha=0.3)
-ax2.legend()
-st.pyplot(fig2, use_container_width=True)
-plt.close(fig2)
-
-st.info(
-    "Interpretation guide (not automatic classification): an early unit-slope trend can indicate wellbore storage; "
-    "a stable derivative plateau can indicate infinite-acting radial flow; late-time derivative changes may indicate "
-    "boundary effects or other heterogeneity. Confirm with test context and appropriate diagnostic methods."
-)
-
-st.subheader("4. Export interpreted dataset")
-out = data.copy()
-out["pressure_change_psi"] = dp
-out["loglog_derivative_psi"] = deriv
-out["horner_fit_psi"] = slope*out["log_horner"] + intercept
-st.download_button("Download interpreted results (CSV)", out.to_csv(index=False).encode("utf-8"),
-                   "pta_interpreted_results.csv", "text/csv")
-st.download_button("Download interpreted results (Excel)", to_excel_bytes(out),
-                   "pta_interpreted_results.xlsx",
+st.header("Some sample dataset")
+st.download_button("Download Sample Excel file", excel_bytes(sample), "sample_pta_data.xlsx",
                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-with st.expander("Assumptions and limitations"):
+with st.expander("Engineering assumptions and limitations"):
     st.markdown("""
-    - Designed for a single-rate oil pressure-buildup test with constant pre-shut-in rate.
-    - Uses field units: q in STB/day, μ in cP, Bo in rb/STB, h and rw in ft, pressure in psi, time in hours.
-    - The conventional semilog permeability relation assumes an appropriate radial-flow straight-line interval.
-    - The skin estimate is approximate and requires consistent pressure datum and a representative flowing pressure immediately before shut-in.
-    - The derivative shown is a centered finite-difference estimate; noisy or irregularly spaced data may require smoothing and a proper Bourdet derivative.
-    - Multiphase flow, variable rates, changing well conditions, phase behavior, non-Darcy flow, partial penetration and complex boundaries are not fully modelled.
-    - The app does not independently validate data quality or guarantee unique flow-regime identification.
+    - Assumes a single-rate oil pressure-buildup test with constant pre-shut-in rate.
+    - Time is elapsed shut-in time in hours; pressure is psia; rate is STB/day; viscosity is cP; Bo is rb/STB; thickness and wellbore radius are ft.
+    - The selected IARF interval must represent infinite-acting radial flow. The app does not automatically identify flow regimes.
+    - The derivative is a three-point logarithmic derivative for irregularly spaced data; noisy data can still require smoothing.
+    - Permeability and skin estimates are screening estimates. Verify pressure datum, units, test conditions, flow regime and equations against a trusted well-test reference before field use.
+    - The a and b inputs draw a reference power-law curve and are not empirical correction factors.
     """)
